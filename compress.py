@@ -27,12 +27,14 @@ import argparse
 import concurrent.futures
 import json
 import math
+import multiprocessing
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -368,7 +370,7 @@ def _double_rate(rate):
     return f"{int(float(m.group(1)) * 2)}{m.group(2)}"
 
 
-def _build_ffmpeg_cmd(src, tmp_dst, quality, engine, maxrate):
+def _build_ffmpeg_cmd(src, tmp_dst, quality, engine, maxrate, progress=False):
     if engine == "hardware":
         video_args = [
             "-c:v", "hevc_videotoolbox", "-q:v", str(quality),
@@ -379,8 +381,10 @@ def _build_ffmpeg_cmd(src, tmp_dst, quality, engine, maxrate):
             "-c:v", "libx265", "-crf", str(quality), "-preset", "fast",
             "-tag:v", VIDEO_TAG,
         ]
+    # `-progress pipe:1` writes machine-readable key=value progress to stdout.
+    progress_args = ["-progress", "pipe:1", "-nostats"] if progress else []
     return [
-        "ffmpeg", "-y", "-hwaccel", HWACCEL, "-i", str(src),
+        "ffmpeg", "-y", *progress_args, "-hwaccel", HWACCEL, "-i", str(src),
         "-vf", SCALE_FILTER,
         *video_args,
         *_maxrate_args(maxrate),
@@ -389,12 +393,67 @@ def _build_ffmpeg_cmd(src, tmp_dst, quality, engine, maxrate):
     ]
 
 
-def encode_one(src, dst, opts):
+def _progress_stats(block, total_dur):
+    """Turn one ffmpeg -progress key=value block into a display dict."""
+    secs = None
+    us = block.get("out_time_us")
+    if us and us.lstrip("-").isdigit():
+        secs = int(us) / 1_000_000
+    elif block.get("out_time") and ":" in block["out_time"]:
+        try:
+            h, m, s = block["out_time"].split(":")
+            secs = int(h) * 3600 + int(m) * 60 + float(s)
+        except ValueError:
+            secs = None
+    pct = None
+    if secs is not None and total_dur:
+        pct = max(0.0, min(100.0, 100.0 * secs / total_dur))
+    return {
+        "pct": pct,
+        "bitrate": (block.get("bitrate") or "").strip(),
+        "speed": (block.get("speed") or "").strip(),
+        "size": (block.get("total_size") or "").strip(),
+    }
+
+
+def _stream_encode(cmd, total_dur, on_progress):
+    """Run an ffmpeg encode, parsing -progress output and calling on_progress.
+
+    Returns (returncode, stderr_text). stderr is drained on a thread so a large
+    error message can't deadlock against the stdout progress pipe.
+    """
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    err = []
+    et = threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)
+    et.start()
+    block = {}
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            block[key] = val
+            if key == "progress":  # end of one progress block
+                on_progress(_progress_stats(block, total_dur))
+                block = {}
+    finally:
+        proc.wait()
+        et.join(timeout=1)
+    return proc.returncode, "".join(err)
+
+
+def encode_one(src, dst, opts, emit=None):
     """
     Encode `src` to `dst` via a tmp file, run safety checks, and atomically move
     into place on success. Returns (ok: bool, message: str).
 
     Originals are never touched. On any failure the tmp file is LEFT on disk.
+
+    `emit`, if given, is a callable receiving progress event dicts (start /
+    progress / check). When None the encode runs without progress streaming.
     """
     src = Path(src)
     dst = Path(dst)
@@ -410,17 +469,28 @@ def encode_one(src, dst, opts):
     except OSError as e:
         return False, f"cannot stat source: {e}"
 
+    total_dur = probe_duration(src) or 0
+    if emit:
+        emit({"type": "start", "file": src.name, "dur": total_dur})
+
     attempt_qualities = (QUALITY, *QUALITY_RETRY_STEPS) if opts.engine == "software" \
         else (QUALITY,)
     # Hardware encoder retries are pointless (it does not honor CRF the same
     # way); software retries at lower quality only if the result is too large.
     last_size = None
     for q in attempt_qualities:
-        cmd = _build_ffmpeg_cmd(src, tmp_dst, q, opts.engine, opts.maxrate)
-        res = _run(cmd)
-        if res.returncode != 0:
+        cmd = _build_ffmpeg_cmd(src, tmp_dst, q, opts.engine, opts.maxrate,
+                                progress=bool(emit))
+        if emit:
+            def _cb(stats, _f=src.name):
+                emit({"type": "progress", "file": _f, **stats})
+            rc, errtext = _stream_encode(cmd, total_dur, _cb)
+        else:
+            res = _run(cmd)
+            rc, errtext = res.returncode, res.stderr
+        if rc != 0:
             return False, (
-                f"ffmpeg failed (q={q}); tmp left at {tmp_dst}\n{res.stderr.strip()}"
+                f"ffmpeg failed (q={q}); tmp left at {tmp_dst}\n{errtext.strip()}"
             )
         last_size = tmp_dst.stat().st_size
         if last_size <= src_size:
@@ -428,6 +498,8 @@ def encode_one(src, dst, opts):
         # else retry at lower quality (software only); loop continues.
 
     # Safety checks against the tmp output.
+    if emit:
+        emit({"type": "check", "file": src.name})
     reasons = run_checks(src, tmp_dst, opts)
     if reasons:
         detail = "; ".join(reasons)
@@ -525,6 +597,117 @@ def run_folder_mode(root, opts):
 
 
 # --------------------------------------------------------------------------
+# Progress reporting
+# --------------------------------------------------------------------------
+class _QueueEmitter:
+    """Picklable callable that forwards progress events into a queue (workers)."""
+
+    def __init__(self, queue):
+        self.queue = queue
+
+    def __call__(self, event):
+        try:
+            self.queue.put(event)
+        except Exception:
+            pass
+
+
+def _fmt_dur(seconds):
+    if not seconds:
+        return "?"
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}" if seconds >= 60 \
+        else f"{seconds:.0f}s"
+
+
+class ProgressReporter:
+    """Renders encode progress. Live multi-line block on a TTY; otherwise a
+    plain completion line per file (CI/log friendly). Thread-safe so a queue
+    drainer thread and the main thread can both update it."""
+
+    def __init__(self, total, live):
+        self.total = total
+        self.live = live
+        self.lock = threading.Lock()
+        self.active = {}        # name -> latest stats
+        self.completed = 0
+        self.failures = 0
+        self._lines = 0         # height of the live block currently drawn
+
+    # -- events from encode_one (start/progress/check) --
+    def handle(self, ev):
+        with self.lock:
+            name, t = ev["file"], ev["type"]
+            if t == "start":
+                self.active[name] = {"dur": ev.get("dur"), "pct": None,
+                                     "bitrate": "", "speed": "", "state": "encoding"}
+            elif t == "progress" and name in self.active:
+                self.active[name].update(pct=ev.get("pct"), bitrate=ev.get("bitrate"),
+                                         speed=ev.get("speed"), size=ev.get("size"))
+            elif t == "check" and name in self.active:
+                self.active[name]["state"] = "verifying"
+            if self.live:
+                self._render()
+
+    # -- final result for a file (from the main thread) --
+    def end(self, name, ok, msg):
+        with self.lock:
+            self.active.pop(name, None)
+            self.completed += 1
+            if not ok:
+                self.failures += 1
+            if self.live:
+                self._clear()
+            tag = "OK" if ok else "FAIL"
+            stream = sys.stdout if (ok or self.live) else sys.stderr
+            print(f"[{self.completed}/{self.total}] {tag}: {msg}", file=stream)
+            if self.live:
+                self._render()
+
+    def finish(self):
+        with self.lock:
+            if self.live:
+                self._clear()
+            print(f"\nDone. {self.total - self.failures}/{self.total} succeeded. "
+                  f"Originals were not touched.")
+
+    # -- live rendering (caller holds the lock) --
+    def _clear(self):
+        if self._lines:
+            sys.stdout.write(f"\033[{self._lines}A\033[J")
+            self._lines = 0
+
+    def _render(self):
+        self._clear()
+        running = len(self.active)
+        queued = max(0, self.total - self.completed - running)
+        lines = [f"Encoding: {self.completed}/{self.total} done · "
+                 f"{running} running · {queued} queued"]
+        for name, st in self.active.items():
+            pct = st.get("pct")
+            pctstr = f"{pct:4.0f}%" if pct is not None else "  --%"
+            state = st.get("state", "encoding")
+            bitrate = st.get("bitrate") or "-"
+            speed = st.get("speed") or "-"
+            lines.append(
+                f"  {name[:26]:<26} {state:<9} {pctstr}  "
+                f"in {_fmt_dur(st.get('dur')):>5}  out {bitrate:>12}  {speed:>6}"
+            )
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+        self._lines = len(lines)
+
+
+def _settings_summary(opts):
+    if opts.engine == "hardware":
+        codec = f"hevc_videotoolbox q:v {QUALITY}"
+    else:
+        codec = f"libx265 CRF {QUALITY} preset fast"
+    return (f"Settings: engine={opts.engine} ({codec}), "
+            f"scale<={MAX_WIDTH}x{MAX_HEIGHT}@{MAX_FPS}fps, "
+            f"maxrate={opts.maxrate or 'none'}, jobs={opts.jobs}")
+
+
+# --------------------------------------------------------------------------
 # Parallel job runner (shared by file & folder modes)
 # --------------------------------------------------------------------------
 def _run_jobs(jobs, opts):
@@ -532,32 +715,51 @@ def _run_jobs(jobs, opts):
         print("Nothing to encode.")
         return 0
 
-    failures = 0
     total = len(jobs)
+    live = sys.stdout.isatty() and not getattr(opts, "no_progress", False)
+    print(_settings_summary(opts))
+    reporter = ProgressReporter(total, live)
+
     if opts.jobs <= 1 or total == 1:
-        for i, (src, dst) in enumerate(jobs, 1):
-            ok, msg = encode_one(src, dst, opts)
-            failures += _report(i, total, ok, msg)
+        emit = reporter.handle if live else None
+        for src, dst in jobs:
+            ok, msg = encode_one(src, dst, opts, emit=emit)
+            reporter.end(Path(src).name, ok, msg)
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=opts.jobs) as ex:
-            futures = {
-                ex.submit(encode_one, src, dst, opts): (src, dst)
-                for src, dst in jobs
-            }
-            for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
-                ok, msg = fut.result()
-                failures += _report(i, total, ok, msg)
+        manager = drainer = queue = None
+        emitter = None
+        if live:
+            manager = multiprocessing.Manager()
+            queue = manager.Queue()
+            emitter = _QueueEmitter(queue)
+            drainer = threading.Thread(
+                target=_drain_progress, args=(queue, reporter), daemon=True)
+            drainer.start()
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=opts.jobs) as ex:
+                futures = {
+                    ex.submit(encode_one, src, dst, opts, emitter): src
+                    for src, dst in jobs
+                }
+                for fut in concurrent.futures.as_completed(futures):
+                    ok, msg = fut.result()
+                    reporter.end(Path(futures[fut]).name, ok, msg)
+        finally:
+            if live:
+                queue.put(None)
+                drainer.join(timeout=2)
+                manager.shutdown()
 
-    print(f"\nDone. {total - failures}/{total} succeeded. "
-          f"Originals were not touched.")
-    return 1 if failures else 0
+    reporter.finish()
+    return 1 if reporter.failures else 0
 
 
-def _report(i, total, ok, msg):
-    tag = "OK" if ok else "FAIL"
-    stream = sys.stdout if ok else sys.stderr
-    print(f"[{i}/{total}] {tag}: {msg}", file=stream)
-    return 0 if ok else 1
+def _drain_progress(queue, reporter):
+    while True:
+        ev = queue.get()
+        if ev is None:
+            break
+        reporter.handle(ev)
 
 
 # --------------------------------------------------------------------------
@@ -605,6 +807,8 @@ def build_parser():
                    default=DEFAULT_AUDIO_DIFF_THRESHOLD)
     p.add_argument("--dry-run", action="store_true",
                    help="folder mode: show the plan, encode nothing")
+    p.add_argument("--no-progress", action="store_true",
+                   help="disable the live progress display (auto-off when not a TTY)")
     return p
 
 

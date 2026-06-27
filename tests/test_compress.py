@@ -144,6 +144,25 @@ class TestHelpers(unittest.TestCase):
         self.assertIn("hevc_videotoolbox", cmd)
         self.assertIn("-maxrate", cmd)
 
+    def test_progress_flag_adds_pipe(self):
+        on = compress._build_ffmpeg_cmd("s.mp4", "t.mp4", 28, "software", None, progress=True)
+        self.assertIn("-progress", on)
+        self.assertIn("pipe:1", on)
+        off = compress._build_ffmpeg_cmd("s.mp4", "t.mp4", 28, "software", None)
+        self.assertNotIn("-progress", off)
+
+    def test_progress_stats_percent(self):
+        block = {"out_time_us": "3000000", "bitrate": "850.0kbits/s",
+                 "speed": "3.2x", "total_size": "1024", "progress": "continue"}
+        st = compress._progress_stats(block, total_dur=6.0)
+        self.assertAlmostEqual(st["pct"], 50.0, places=1)
+        self.assertEqual(st["bitrate"], "850.0kbits/s")
+        self.assertEqual(st["speed"], "3.2x")
+
+    def test_progress_stats_unknown_duration(self):
+        st = compress._progress_stats({"out_time_us": "1000000"}, total_dur=0)
+        self.assertIsNone(st["pct"])
+
 
 # --------------------------------------------------------------------------
 # Integration tests: safety checks (synthetic clips)

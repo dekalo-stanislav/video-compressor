@@ -46,6 +46,10 @@ whose output already exists are skipped.
 - `-j N` — parallel encodes in folder mode (default: CPU count, max 8).
 - `--dry-run` — folder mode only: print the plan (dirs, copies, encodes, skips)
   and write nothing. **Always offer a dry run before a large folder job.**
+- `--no-progress` — disable the live progress display. A live per-file display
+  (name, %, input duration, output bitrate, speed, done/running/queued counter)
+  shows automatically on a TTY and auto-disables when output isn't a terminal,
+  so you don't need this flag when capturing output programmatically.
 - `--suffix NAME` — folder destination suffix (default `reencoded`).
 - Safety thresholds: `--ssim-threshold` (default 0.90), `--psnr-threshold`
   (30), `--duration-tolerance` (0.5s), `--audio-diff-threshold` (0.15).

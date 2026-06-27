@@ -50,8 +50,18 @@ Useful flags:
 -j N                         # parallel encodes in folder mode
 --maxrate 1000k              # optional hard peak-bitrate ceiling (default: none, CRF-driven)
 --dry-run                    # folder mode: show the plan, write nothing
+--no-progress                # disable the live progress display
 --ssim-threshold / --psnr-threshold / --duration-tolerance / --audio-diff-threshold
 ```
+
+## Progress output
+
+When run in a terminal, a live display shows each encoding file with its percent
+complete, input duration, output bitrate and speed, plus a `done / running /
+queued` counter (and a `verifying` state while safety checks run). In folder mode
+every concurrently-encoding file gets its own line. The display auto-disables
+when stdout isn't a TTY (pipes, CI, logs) — there you get one completion line per
+file instead — or you can force that with `--no-progress`.
 
 Quality is controlled by CRF (constant quality); there is **no bitrate cap by
 default**, so the encoder spends what each clip needs and high-detail/motion
