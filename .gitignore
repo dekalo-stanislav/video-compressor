@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+
+# Packaging build artifacts
+build/
+dist/
+*.egg-info/
+
+# macOS
+.DS_Store
+
+# Encoder outputs (never commit reencoded media or in-flight tmp files)
+tmp_*.mp4
+*_compressed_*.mp4
+*_reencoded/
+
+# Local source videos (multi-GB originals; 5s clips live in tests/fixtures/)
+samples/

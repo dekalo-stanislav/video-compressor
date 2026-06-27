@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-compressor"
+version = "1.0.0"
+description = "Reencode video files to HEVC/AAC mp4 to reduce size, with safety checks and rollback so originals are never touched."
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Olha Dekalo", email = "dekalo.olga@gmail.com" }]
+keywords = ["video", "ffmpeg", "hevc", "x265", "transcode", "compression"]
+# Pure standard library. ffmpeg/ffprobe are external runtime requirements (not
+# Python packages) — install them via your OS package manager / Homebrew.
+dependencies = []
+
+[project.scripts]
+video-compressor = "compress:main"
+
+[tool.setuptools]
+py-modules = ["compress"]
