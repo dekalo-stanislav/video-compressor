@@ -163,6 +163,12 @@ class TestHelpers(unittest.TestCase):
         st = compress._progress_stats({"out_time_us": "1000000"}, total_dur=0)
         self.assertIsNone(st["pct"])
 
+    def test_human_bitrate(self):
+        self.assertEqual(compress._human_bitrate(5_100_000), "5.1Mbit/s")
+        self.assertEqual(compress._human_bitrate(850_000), "850kbit/s")
+        self.assertEqual(compress._human_bitrate(0), "-")
+        self.assertEqual(compress._human_bitrate(None), "-")
+
 
 # --------------------------------------------------------------------------
 # Integration tests: safety checks (synthetic clips)

@@ -57,8 +57,9 @@ Useful flags:
 ## Progress output
 
 When run in a terminal, a live display shows each encoding file with its percent
-complete, input duration, output bitrate and speed, plus a `done / running /
-queued` counter (and a `verifying` state while safety checks run). In folder mode
+complete, input duration and average input bitrate, live output bitrate and
+speed, plus a `done / running / queued` counter (and a `verifying` state while
+safety checks run) — e.g. `in 5s @ 5.1Mbit/s  out 980kbits/s`. In folder mode
 every concurrently-encoding file gets its own line. The display auto-disables
 when stdout isn't a TTY (pipes, CI, logs) — there you get one completion line per
 file instead — or you can force that with `--no-progress`.

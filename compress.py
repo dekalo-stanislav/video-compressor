@@ -471,7 +471,9 @@ def encode_one(src, dst, opts, emit=None):
 
     total_dur = probe_duration(src) or 0
     if emit:
-        emit({"type": "start", "file": src.name, "dur": total_dur})
+        in_bitrate = _human_bitrate(src_size * 8 / total_dur) if total_dur else "-"
+        emit({"type": "start", "file": src.name, "dur": total_dur,
+              "in_bitrate": in_bitrate})
 
     attempt_qualities = (QUALITY, *QUALITY_RETRY_STEPS) if opts.engine == "software" \
         else (QUALITY,)
@@ -619,6 +621,15 @@ def _fmt_dur(seconds):
         else f"{seconds:.0f}s"
 
 
+def _human_bitrate(bits_per_sec):
+    """Format a bitrate (bits/s) like '5.1Mbit/s' / '850kbit/s', or '-'."""
+    if not bits_per_sec or bits_per_sec <= 0:
+        return "-"
+    if bits_per_sec >= 1_000_000:
+        return f"{bits_per_sec / 1_000_000:.1f}Mbit/s"
+    return f"{bits_per_sec / 1_000:.0f}kbit/s"
+
+
 class ProgressReporter:
     """Renders encode progress. Live multi-line block on a TTY; otherwise a
     plain completion line per file (CI/log friendly). Thread-safe so a queue
@@ -638,8 +649,10 @@ class ProgressReporter:
         with self.lock:
             name, t = ev["file"], ev["type"]
             if t == "start":
-                self.active[name] = {"dur": ev.get("dur"), "pct": None,
-                                     "bitrate": "", "speed": "", "state": "encoding"}
+                self.active[name] = {"dur": ev.get("dur"),
+                                     "in_bitrate": ev.get("in_bitrate", "-"),
+                                     "pct": None, "bitrate": "", "speed": "",
+                                     "state": "encoding"}
             elif t == "progress" and name in self.active:
                 self.active[name].update(pct=ev.get("pct"), bitrate=ev.get("bitrate"),
                                          speed=ev.get("speed"), size=ev.get("size"))
@@ -688,9 +701,11 @@ class ProgressReporter:
             state = st.get("state", "encoding")
             bitrate = st.get("bitrate") or "-"
             speed = st.get("speed") or "-"
+            in_br = st.get("in_bitrate", "-")
             lines.append(
                 f"  {name[:26]:<26} {state:<9} {pctstr}  "
-                f"in {_fmt_dur(st.get('dur')):>5}  out {bitrate:>12}  {speed:>6}"
+                f"in {_fmt_dur(st.get('dur')):>5} @ {in_br:>9}  "
+                f"out {bitrate:>12}  {speed:>6}"
             )
         sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.flush()
