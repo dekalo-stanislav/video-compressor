@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-compressor"
-version = "1.0.0"
+version = "1.0.1"
 description = "Reencode video files to HEVC/AAC mp4 to reduce size, with safety checks and rollback so originals are never touched."
 readme = "README.md"
 requires-python = ">=3.9"

@@ -38,6 +38,8 @@ import threading
 from datetime import date
 from pathlib import Path
 
+__version__ = "1.0.1"
+
 # ===== Encoding config (single source of truth) =====
 SRC_EXTENSIONS = ("webm", "mp4", "mov", "mkv")
 SUFFIX_TAG = "compressed"          # per-file output marker (file mode)
@@ -824,6 +826,7 @@ def build_parser():
                    help="folder mode: show the plan, encode nothing")
     p.add_argument("--no-progress", action="store_true",
                    help="disable the live progress display (auto-off when not a TTY)")
+    p.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     return p
 
 
